@@ -12,7 +12,7 @@ import {
 import EmptyStateCard from '../components/EmptyStateCard';
 import PillTabBar from '../components/PillTabBar';
 import AutocompleteSetupModal from '../components/skills/AutocompleteSetupModal';
-// import MeetingBotsCard from '../components/skills/MeetingBotsCard';
+import MeetingBotsCard from '../components/skills/MeetingBotsCard';
 import ScreenIntelligenceSetupModal from '../components/skills/ScreenIntelligenceSetupModal';
 import UnifiedSkillCard from '../components/skills/SkillCard';
 import { SKILL_CATEGORY_ORDER, type SkillCategory } from '../components/skills/skillCategories';
@@ -838,7 +838,7 @@ export default function Skills() {
                   </div>
                 )}
 
-                {/* <MeetingBotsCard onToast={addToast} /> */}
+                <MeetingBotsCard />
 
                 {activeTab === 'composio' && (
                   <div className="rounded-2xl border border-stone-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-3 shadow-soft animate-fade-up">

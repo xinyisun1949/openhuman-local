@@ -6,7 +6,10 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::core::event_bus::BackendMeetTurn;
 use crate::openhuman::meet::ops::validate_display_name;
+use crate::openhuman::memory::ingest_pipeline;
+use crate::openhuman::memory_sync::canonicalize::chat::{ChatBatch, ChatMessage};
 use crate::openhuman::socket::global_socket_manager;
 use crate::rpc::RpcOutcome;
 
@@ -21,6 +24,79 @@ const ALLOWED_HOSTS: &[(&str, &str)] = &[
     ("teams.microsoft.com", "teams"),
     ("webex.com", "webex"),
 ];
+
+fn transcript_turns_to_chat_batch(
+    turns: &[BackendMeetTurn],
+    duration_ms: u64,
+) -> Option<ChatBatch> {
+    // Cap at 48 h to avoid DateTime underflow; real meetings never exceed this.
+    const MAX_DURATION_MS: u64 = 172_800_000;
+    let duration_i64 = i64::try_from(duration_ms.min(MAX_DURATION_MS)).unwrap_or(172_800_000);
+    let base = chrono::Utc::now() - chrono::Duration::milliseconds(duration_i64);
+    // Spread turns evenly across the duration; fall back to 1 ms spacing when
+    // duration is zero or turns is empty (avoids division by zero).
+    let spacing_ms = if turns.is_empty() {
+        1i64
+    } else {
+        i64::try_from(duration_ms / turns.len() as u64).unwrap_or(1)
+    };
+    let mut messages = Vec::new();
+
+    for (idx, turn) in turns.iter().enumerate() {
+        let text = turn.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let author = if turn.role.eq_ignore_ascii_case("assistant") {
+            "OpenHuman"
+        } else {
+            "Meeting participant"
+        };
+        let offset_ms = spacing_ms.saturating_mul(idx as i64);
+        messages.push(ChatMessage {
+            author: author.to_string(),
+            timestamp: base + chrono::Duration::milliseconds(offset_ms),
+            text: text.to_string(),
+            source_ref: Some(format!("backend-meet://turn/{idx}")),
+        });
+    }
+
+    if messages.is_empty() {
+        None
+    } else {
+        Some(ChatBatch {
+            platform: "backend_meet".to_string(),
+            channel_label: "Recall AI meeting".to_string(),
+            messages,
+        })
+    }
+}
+
+pub async fn ingest_backend_meeting_transcript(
+    turns: Vec<BackendMeetTurn>,
+    duration_ms: u64,
+) -> Result<(), String> {
+    let Some(batch) = transcript_turns_to_chat_batch(&turns, duration_ms) else {
+        tracing::debug!("[agent_meetings] transcript had no ingestible turns");
+        return Ok(());
+    };
+
+    let config = crate::openhuman::config::Config::load_or_init()
+        .await
+        .map_err(|e| format!("[agent_meetings] config load failed: {e}"))?;
+    let source_id = format!("meet:recall:{}", chrono::Utc::now().timestamp_millis());
+    let tags = vec!["meeting".to_string(), "recall_ai".to_string()];
+    let result = ingest_pipeline::ingest_chat(&config, &source_id, "user", tags, batch)
+        .await
+        .map_err(|e| format!("[agent_meetings] transcript ingest failed: {e:#}"))?;
+
+    tracing::info!(
+        source_id = %source_id,
+        chunks_written = result.chunks_written,
+        "[agent_meetings] transcript ingested into memory tree"
+    );
+    Ok(())
+}
 
 fn validate_meeting_url(raw: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(raw.trim()).map_err(|e| format!("invalid meeting URL: {e}"))?;
@@ -97,16 +173,35 @@ pub async fn handle_join(params: Map<String, Value>) -> Result<Value, String> {
         "[agent_meetings] emitting bot:join"
     );
 
-    mgr.emit(
-        "bot:join",
-        json!({
-            "meetUrl": normalized_url.as_str(),
-            "displayName": display_name,
-            "platform": platform,
-        }),
-    )
-    .await
-    .map_err(|e| format!("[agent_meetings] emit failed: {e}"))?;
+    let mut join_payload = json!({
+        "meetUrl": normalized_url.as_str(),
+        "displayName": display_name,
+        "platform": platform,
+    });
+    if let Some(map) = join_payload.as_object_mut() {
+        if let Some(agent_name) = &req.agent_name {
+            map.insert("agentName".to_string(), json!(agent_name));
+        }
+        if let Some(system_prompt) = &req.system_prompt {
+            map.insert("systemPrompt".to_string(), json!(system_prompt));
+        }
+        if let Some(mascot_id) = &req.mascot_id {
+            map.insert("mascotId".to_string(), json!(mascot_id));
+        }
+        if let Some(rive_colors) = &req.rive_colors {
+            map.insert(
+                "riveColors".to_string(),
+                json!({
+                    "primaryColor": rive_colors.primary_color,
+                    "secondaryColor": rive_colors.secondary_color,
+                }),
+            );
+        }
+    }
+
+    mgr.emit("bot:join", join_payload)
+        .await
+        .map_err(|e| format!("[agent_meetings] emit failed: {e}"))?;
 
     let response = BackendMeetJoinResponse {
         ok: true,
@@ -220,6 +315,30 @@ mod tests {
 
         let url = url::Url::parse("https://company.zoom.us/j/123").unwrap();
         assert_eq!(infer_platform(&url), "zoom");
+    }
+
+    #[test]
+    fn transcript_turns_convert_to_chat_batch() {
+        let batch = transcript_turns_to_chat_batch(
+            &[
+                BackendMeetTurn {
+                    role: "user".to_string(),
+                    content: "[Alice] OpenHuman, summarize this.".to_string(),
+                },
+                BackendMeetTurn {
+                    role: "assistant".to_string(),
+                    content: "Sure, here is the summary.".to_string(),
+                },
+            ],
+            1_000,
+        )
+        .expect("batch");
+
+        assert_eq!(batch.platform, "backend_meet");
+        assert_eq!(batch.messages.len(), 2);
+        assert_eq!(batch.messages[0].author, "Meeting participant");
+        assert_eq!(batch.messages[1].author, "OpenHuman");
+        assert!(batch.messages[0].text.contains("summarize"));
     }
 
     #[tokio::test]
